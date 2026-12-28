@@ -37,6 +37,10 @@ const MAX_START: usize = MAX_BUF / 2;
 const ROOMY: usize = 32 << 10;
 /// The least of an uninitialized output to clear at first.
 const MIN_CLEAR: usize = 512;
+/// A DEFLATE match emits up to 258 bytes and needs at least one bit
+/// each for its length and distance, so one input byte covers at most
+/// four such matches.
+const MAX_EXPANSION: usize = 4 * 258;
 
 #[derive(Clone)]
 pub struct ErrorMessage(&'static str);
@@ -315,10 +319,15 @@ impl InflateBackend for Inflate {
 
         let (mut read, mut written) = (0, 0);
         if self.dec.total_in() == 0 && !self.done && !input.is_empty() {
-            // Clear only the prefix used for direct decoding. `Finish` starts
-            // over if it runs out of room, so give it everything.
+            if flush == FlushDecompress::Finish {
+                // Keep the one-shot path without clearing bytes the stream
+                // cannot reach, even at the maximum compression ratio.
+                let len = output.len().min(input.len().saturating_mul(MAX_EXPANSION));
+                return self.decompress(input, initialize_buffer(&mut output[..len]), flush);
+            }
+            // With more input to come, clear just the direct decode prefix.
             let piece = input.len().saturating_mul(8).max(MIN_CLEAR);
-            if flush == FlushDecompress::Finish || piece >= output.len() {
+            if piece >= output.len() {
                 return self.decompress(input, initialize_buffer(output), flush);
             }
             let piece = piece.min(MAX_START);
@@ -333,6 +342,7 @@ impl InflateBackend for Inflate {
         }
 
         self.decompress_with_window(input, output, read, written, |dst, src| {
+            // Use write_copy_of_slice once the Sirocco MSRV reaches 1.93.
             for (slot, &byte) in dst.iter_mut().zip(src) {
                 slot.write(byte);
             }
@@ -524,7 +534,7 @@ impl Backend for Deflate {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_BUF, MAX_START, MIN_BUF};
+    use super::{MAX_BUF, MAX_EXPANSION, MAX_START, MIN_BUF};
     use crate::io::Write;
     use crate::{write::ZlibEncoder, Compression, Decompress, FlushDecompress, Status};
     use alloc::vec::Vec;
@@ -559,6 +569,32 @@ mod tests {
                 assert_eq!(decoder.total_out(), capacity.min(input.len()) as u64);
                 assert_eq!(output, input[..capacity.min(input.len())]);
             }
+        }
+    }
+
+    #[test]
+    fn finish_appends_with_room_to_spare() {
+        let mut decoder = Decompress::new(true);
+        let mut output = Vec::with_capacity(2 * MAX_BUF);
+        let prefix = b"prefix";
+        for len in [128, 3 * MIN_BUF, MAX_START + 1] {
+            let input = vec![b'a'; len];
+            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(&input).unwrap();
+            let compressed = encoder.finish().unwrap();
+
+            decoder.reset(true);
+            output.clear();
+            output.extend_from_slice(prefix);
+            assert!(compressed.len() * MAX_EXPANSION < output.spare_capacity_mut().len());
+            let status = decoder
+                .decompress_vec(&compressed, &mut output, FlushDecompress::Finish)
+                .unwrap();
+            assert_eq!(status, Status::StreamEnd);
+            assert_eq!(decoder.total_in() as usize, compressed.len());
+            assert_eq!(decoder.total_out() as usize, len);
+            assert_eq!(&output[..prefix.len()], prefix);
+            assert!(output[prefix.len()..] == input);
         }
     }
 
